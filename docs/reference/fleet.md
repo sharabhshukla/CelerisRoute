@@ -10,6 +10,8 @@ Many subproblems on one shared network. See the guide page [Fleet pricing](../gu
 
 ::: celerisroute.fleet.FleetStatistics
 
+::: celerisroute.fleet.VesselPriceResult
+
 ::: celerisroute.fleet.IndexedDuals
 
 ::: celerisroute.fleet.PortTimeProductDuals

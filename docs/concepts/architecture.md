@@ -67,6 +67,8 @@ cpp/
     pricing_fleet.hpp    shared reduced costs, vessel profiles, schedulers
   src/                   the matching .cpp files
   bindings/python.cpp    the nanobind module celerisroute._core
+  bindings/c_api.cpp     the flat C ABI, library celerisroute_c
+  tests/test_c_api.cpp   end-to-end tests of the C ABI
   bench/bench_core.cpp   native benchmark harness
 src/celerisroute/        Python API: states, graph, resources, solvers,
                          pricing, fleet, results, errors
@@ -86,6 +88,41 @@ dominance, bidirectional search, label limits, K-best RCSP) can replace
 New resource types need a new extension and dominance rule in
 `cpp/src/rcsp_solver.cpp` and a new `sense` in
 `src/celerisroute/resources.py`.
+
+## The C ABI
+
+Python is not the only caller. `cpp/bindings/c_api.cpp` exposes the same
+operations as the nanobind module through a flat C interface,
+`cpp/include/celerisroute/c_api.h`, built as the shared library
+`celerisroute_c` when CMake is given `-DCELERISROUTE_BUILD_CAPI=ON`. The Julia
+package [CelerisRoute.jl](https://github.com/sharabhshukla/CelerisRoute.jl)
+calls it with `ccall`; any language with a C foreign-function interface can.
+
+| rule | what it means |
+|---|---|
+| opaque handles | `cr_builder`, `cr_network`, `cr_engine`, `cr_fleet` and one handle per result kind, each freed with its `*_free` function |
+| status codes | every function returns `CR_OK` or a `CR_ERR_*` code; `cr_last_error()` holds the message, per thread. No C++ exception crosses the boundary |
+| flat arrays | inputs and outputs are pointers and lengths; sparse matrices are compressed sparse columns, the layout of SciPy's `csc_array` and Julia's `SparseMatrixCSC` |
+| 0-based indices | vertices, edges, rows and vessels count from zero |
+| zero copy | result accessors return pointers into the result handle, valid until it is freed |
+| no callbacks | native worker threads never call back into the caller |
+| versioned | `cr_abi_version()` changes with every incompatible change; callers check it on load |
+
+The shared library links the static core and nothing else: no Python, and no
+Boost binary. The tests in `cpp/tests/test_c_api.cpp` drive it end to end and
+run on Linux, macOS and Windows in continuous integration:
+
+```bash
+cmake -S . -B build/capi -DCELERISROUTE_BUILD_PYTHON=OFF -DCELERISROUTE_BUILD_CAPI=ON
+cmake --build build/capi
+ctest --test-dir build/capi
+```
+
+`PricingFleet::price_vessel` exists for callers like the Julia package's
+branch-and-price integration, where a framework hands each subproblem its own
+reduced costs. It prices one vessel on the calling thread with costs supplied
+per edge, reuses the vessel's profile and the fleet's cached bounds, and
+always returns a valid lower bound, even when the search was interrupted.
 
 ## Build
 

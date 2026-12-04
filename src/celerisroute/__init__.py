@@ -34,6 +34,7 @@ from .fleet import (
     IndexedDuals,
     PortTimeProductDuals,
     PricingFleet,
+    VesselPriceResult,
     tbb_available,
     tbb_version,
 )
@@ -76,6 +77,7 @@ __all__ = [
     "SolveStatistics",
     "StateSpace",
     "Status",
+    "VesselPriceResult",
     "__version__",
     "resource_shortest_path",
     "shortest_path",

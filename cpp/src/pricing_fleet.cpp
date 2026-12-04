@@ -510,7 +510,7 @@ std::size_t PricingFleet::add_vessels(const FleetVessels& v) {
     check_rows(v.offset_ptr, count, v.offset_edge.size(), "cost offsets");
     check_rows(v.coef_ptr, count, v.coef_edge.size(), "vessel edge coefficients");
 
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     const std::size_t first = vessels_.size();
     const std::size_t fixed_base = fixed_row_.size();
     const std::size_t overlay_base = overlay_slot_.size();
@@ -686,7 +686,7 @@ void PricingFleet::ensure_executor() {
 }
 
 void PricingFleet::prepare() {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     prepare_locked();
 }
 
@@ -820,7 +820,7 @@ void PricingFleet::reduce(Slot begin, Slot end, double* out) const {
 }
 
 void PricingFleet::update_duals(std::span<const double> duals) {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     update_locked(duals);
 }
 
@@ -880,14 +880,14 @@ void check_solve_arguments(Algorithm algorithm, std::uint32_t max_paths, double 
 FleetResult PricingFleet::solve(std::uint32_t max_paths, bool negative_only, double tolerance,
                                 double time_limit) {
     check_solve_arguments(options_.algorithm, max_paths, tolerance, time_limit);
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     return solve_locked(max_paths, negative_only, tolerance, time_limit, 0.0);
 }
 
 FleetResult PricingFleet::price(std::span<const double> duals, std::uint32_t max_paths,
                                 bool negative_only, double tolerance, double time_limit) {
     check_solve_arguments(options_.algorithm, max_paths, tolerance, time_limit);
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     const auto start = Clock::now();
     update_locked(duals);
     const double update_seconds = seconds_between(start, Clock::now());
@@ -1082,7 +1082,7 @@ void PricingFleet::price_vessel(std::size_t index, Workspace& workspace,
 
 void PricingFleet::append_column(const Vessel& vessel, const PathResult& path,
                                  double fixed_reduced, Workspace& workspace,
-                                 Outcome& outcome) const {
+                                 Outcome& outcome, bool include_fixed) const {
     const Csr& csr = graph_->topology().csr;
     const ResourceTable& table = graph_->resources();
     const double* const base = graph_->slot_cost().data();
@@ -1091,7 +1091,7 @@ void PricingFleet::append_column(const Vessel& vessel, const PathResult& path,
     const std::uint32_t unused_row = static_cast<std::uint32_t>(num_constraints_);
 
     const std::size_t first_edge = outcome.edges.size();
-    double original = vessel.fixed_cost;
+    double original = include_fixed ? vessel.fixed_cost : 0.0;
     for (const Slot slot : path.slots) {
         outcome.edges.push_back(csr.slot_edge[slot]);
         original += base[slot];
@@ -1114,7 +1114,7 @@ void PricingFleet::append_column(const Vessel& vessel, const PathResult& path,
             workspace.add(overlay_coef_row_[k], overlay_coef_value_[k]);
         }
     }
-    for (std::uint32_t j = vessel.fixed_begin; j < vessel.fixed_end; ++j) {
+    for (std::uint32_t j = vessel.fixed_begin; include_fixed && j < vessel.fixed_end; ++j) {
         workspace.add(fixed_row_[j], fixed_value_[j]);
     }
     std::sort(workspace.touched.begin(), workspace.touched.end());
@@ -1222,6 +1222,215 @@ FleetResult PricingFleet::assemble() const {
     return result;
 }
 
+// ------------------------------------------------------- one vessel, own costs
+
+std::unique_ptr<PricingFleet::Workspace> PricingFleet::acquire_workspace() {
+    {
+        const std::lock_guard<std::mutex> lock(spare_mutex_);
+        if (!spare_workspaces_.empty()) {
+            std::unique_ptr<Workspace> workspace = std::move(spare_workspaces_.back());
+            spare_workspaces_.pop_back();
+            return workspace;
+        }
+    }
+    return std::make_unique<Workspace>();
+}
+
+void PricingFleet::release_workspace(std::unique_ptr<Workspace> workspace) {
+    const std::lock_guard<std::mutex> lock(spare_mutex_);
+    spare_workspaces_.push_back(std::move(workspace));
+}
+
+VesselPriceResult PricingFleet::price_vessel(std::size_t index,
+                                             std::span<const double> edge_reduced_costs,
+                                             std::span<const EdgeId> extra_forbidden,
+                                             const VesselPriceOptions& options) {
+    check_solve_arguments(options_.algorithm, options.max_paths, options.tolerance,
+                          options.time_limit);
+    const Topology& topo = graph_->topology();
+    const std::size_t num_edges = topo.num_edges();
+    if (edge_reduced_costs.size() != num_edges) {
+        throw std::invalid_argument("expected " + std::to_string(num_edges) +
+                                    " edge reduced costs (one per edge), got " +
+                                    std::to_string(edge_reduced_costs.size()));
+    }
+    for (std::size_t e = 0; e < num_edges; ++e) {
+        const double value = edge_reduced_costs[e];
+        if (std::isnan(value) || value == -kInf) {
+            throw std::invalid_argument("edge reduced cost " + std::to_string(e) +
+                                        " must be finite, or +infinity to remove the edge");
+        }
+    }
+    for (const EdgeId e : extra_forbidden) {
+        if (e >= num_edges) {
+            throw std::invalid_argument("forbidden edge " + std::to_string(e) +
+                                        " does not exist");
+        }
+    }
+
+    const auto start = Clock::now();
+    StopToken stop;
+    if (options.time_limit < kMaxTimeLimit) {
+        stop.deadline = start + std::chrono::duration_cast<Clock::duration>(
+                                    std::chrono::duration<double>(options.time_limit));
+    }
+
+    // Shared: other price_vessel calls may run alongside, nothing else may.
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    while (!prepared_) {
+        lock.unlock();
+        {
+            const std::lock_guard<std::shared_mutex> exclusive(mutex_);
+            prepare_locked();
+        }
+        lock.lock();
+    }
+    if (index >= vessels_.size()) {
+        throw std::invalid_argument("vessel index " + std::to_string(index) +
+                                    " is outside [0, " + std::to_string(vessels_.size()) + ")");
+    }
+    const Vessel& vessel = vessels_[index];
+
+    VesselPriceResult result;
+    result.edge_ptr.push_back(0);
+    result.coef_ptr.push_back(0);
+    const auto finish = [&] { result.labels.solve_seconds = seconds_between(start, Clock::now()); };
+    if (!vessel.reachable) {
+        result.status = Status::Unreachable;
+        result.exact = true;
+        result.best_reduced_cost = result.lower_bound = kInf;
+        finish();
+        return result;
+    }
+
+    struct Release {
+        PricingFleet& fleet;
+        std::unique_ptr<Workspace> workspace;
+        ~Release() { fleet.release_workspace(std::move(workspace)); }
+    } held{*this, acquire_workspace()};
+    Workspace& workspace = *held.workspace;
+
+    // The vessel's costs: the caller's, by slot, plus the vessel's offsets,
+    // with the extra forbidden edges removed. The workspace is private to
+    // this call, so nothing has to be restored afterwards.
+    const Csr& csr = topo.csr;
+    const std::uint32_t num_slots = csr.num_slots();
+    workspace.epoch = 0;
+    workspace.cost.resize(num_slots);
+    double* const cost = workspace.cost.data();
+    for (Slot slot = 0; slot < num_slots; ++slot) cost[slot] = edge_reduced_costs[csr.slot_edge[slot]];
+    for (std::uint32_t j = vessel.overlay_begin; j < vessel.overlay_end; ++j) {
+        cost[overlay_slot_[j]] += overlay_offset_[j];
+    }
+    for (const EdgeId e : extra_forbidden) cost[edge_slot_[e]] = kInf;
+
+    double fixed_reduced = 0.0;
+    if (!options.exclude_fixed) {
+        fixed_reduced = vessel.fixed_cost;
+        for (std::uint32_t j = vessel.fixed_begin; j < vessel.fixed_end; ++j) {
+            fixed_reduced -= fixed_value_[j] * duals_[fixed_row_[j]];
+        }
+    }
+
+    // Resource-relaxed minimum on the same costs: a lower bound on every
+    // feasible path, and the proof of unreachability when there is no path.
+    const auto relaxed = [&] { return solve_dag(csr, cost, vessel.source, vessel.target, workspace.dag); };
+
+    PathResult single;
+    std::vector<PathResult> many;
+    const bool rcsp = options_.algorithm == Algorithm::Rcsp;
+    bool exact = true;
+    if (rcsp) {
+        exact = options_.rcsp.dominance_tolerance == 0.0;
+        const RcspData& data = graph_->resources().tracked_data;
+        const double* to_go = nullptr;
+        if (vessel.bound != kInvalid) {
+            to_go = bounds_[vessel.bound].to_go.data();
+        } else {
+            resource_to_go(csr, data, vessel.source, vessel.target, workspace.rcsp.to_go);
+            to_go = workspace.rcsp.to_go.data();
+        }
+        const double* const upper =
+            limits_.empty() ? nullptr : limits_.data() + index * data.num_resources;
+        if (stop.stop_requested()) {
+            single.status = Status::Interrupted;
+        } else {
+            single = solve_rcsp(csr, data, cost, vessel.source, vessel.target, options_.rcsp,
+                                workspace.rcsp, result.labels, to_go, upper, &stop);
+        }
+        if (single.status != Status::Optimal) {
+            const PathResult bound = relaxed();
+            if (bound.status != Status::Optimal) {
+                // No path at all: exact whatever happened to the search.
+                result.status = Status::Unreachable;
+                result.exact = true;
+                result.best_reduced_cost = result.lower_bound = kInf;
+                finish();
+                return result;
+            }
+            result.lower_bound = fixed_reduced + bound.cost;
+            if (single.status == Status::Interrupted) {
+                result.status = Status::Interrupted;
+                finish();
+                return result;
+            }
+            // Paths exist but none is feasible. Proven only by an exact search.
+            result.status = Status::Infeasible;
+            result.exact = exact;
+            result.best_reduced_cost = kInf;
+            if (exact) result.lower_bound = kInf;
+            finish();
+            return result;
+        }
+    } else if (options.max_paths == 1) {
+        single = solve_dag(csr, cost, vessel.source, vessel.target, workspace.dag);
+    } else {
+        many = solve_dag_k_best(csr, cost, vessel.source, vessel.target, options.max_paths,
+                                workspace.k_best);
+    }
+
+    const std::size_t found =
+        options.max_paths == 1 ? (single.status == Status::Optimal ? 1 : 0) : many.size();
+    if (found == 0) {
+        result.status = Status::Unreachable;
+        result.exact = true;
+        result.best_reduced_cost = result.lower_bound = kInf;
+        finish();
+        return result;
+    }
+
+    result.status = Status::Optimal;
+    result.exact = exact;
+    result.best_reduced_cost =
+        fixed_reduced + (options.max_paths == 1 ? single.cost : many.front().cost);
+    result.lower_bound = exact ? result.best_reduced_cost
+                               : std::min(result.best_reduced_cost, fixed_reduced + relaxed().cost);
+
+    if (workspace.accumulator.size() != num_constraints_) {
+        workspace.accumulator.assign(num_constraints_, 0.0);
+        workspace.touched_flag.assign(num_constraints_, 0);
+        workspace.touched.clear();
+    }
+    Outcome outcome;
+    for (std::size_t p = 0; p < found; ++p) {
+        const PathResult& path = options.max_paths == 1 ? single : many[p];
+        if (options.negative_only && !(fixed_reduced + path.cost < -options.tolerance)) break;
+        append_column(vessel, path, fixed_reduced, workspace, outcome, !options.exclude_fixed);
+    }
+    for (std::size_t c = 0; c < outcome.num_columns(); ++c) {
+        result.edge_ptr.push_back(outcome.edge_end[c]);
+        result.coef_ptr.push_back(outcome.coef_end[c]);
+    }
+    result.edges.assign(outcome.edges.begin(), outcome.edges.end());
+    result.original_cost = std::move(outcome.original);
+    result.reduced_cost = std::move(outcome.reduced);
+    result.resources = std::move(outcome.resources);
+    result.coef_row.assign(outcome.coef_row.begin(), outcome.coef_row.end());
+    result.coef_value = std::move(outcome.coef_value);
+    finish();
+    return result;
+}
+
 // ---------------------------------------------------------------- accessors
 
 void PricingFleet::cancel() {
@@ -1231,27 +1440,27 @@ void PricingFleet::cancel() {
 void PricingFleet::debug_fail_vessel(std::uint32_t vessel) { debug_fail_.store(vessel); }
 
 std::size_t PricingFleet::num_vessels() const {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     return vessels_.size();
 }
 
 unsigned PricingFleet::threads() const {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     return executor_ != nullptr ? executor_->slots() : resolved_threads();
 }
 
 bool PricingFleet::prepared() const {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     return prepared_;
 }
 
 bool PricingFleet::has_duals() const {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     return has_duals_;
 }
 
 std::vector<std::uint8_t> PricingFleet::reachable() const {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     if (!prepared_) throw std::invalid_argument("call prepare() first");
     std::vector<std::uint8_t> flags(vessels_.size());
     for (std::size_t i = 0; i < flags.size(); ++i) flags[i] = vessels_[i].reachable ? 1 : 0;
@@ -1259,7 +1468,7 @@ std::vector<std::uint8_t> PricingFleet::reachable() const {
 }
 
 FleetMemory PricingFleet::memory() const {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::shared_mutex> lock(mutex_);
     const Topology& topo = graph_->topology();
     const Csr& csr = topo.csr;
     const ResourceTable& table = graph_->resources();
@@ -1280,6 +1489,10 @@ FleetMemory PricingFleet::memory() const {
                      bytes_of(overlay_coef_row_) + bytes_of(overlay_coef_value_);
     for (const Bound& bound : bounds_) memory.bound_cache += bytes_of(bound.to_go);
     for (const Workspace& workspace : workspaces_) memory.workspaces += workspace.bytes();
+    {
+        const std::lock_guard<std::mutex> spare(spare_mutex_);
+        for (const auto& workspace : spare_workspaces_) memory.workspaces += workspace->bytes();
+    }
     for (const Outcome& outcome : outcomes_) memory.results += outcome.bytes();
     return memory;
 }

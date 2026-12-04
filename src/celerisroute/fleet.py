@@ -52,7 +52,7 @@ from .pricing import (
     _check_tolerance,
     _multiple_paths_unsupported,
 )
-from .results import Column, Status, _freeze, decode_status
+from .results import Column, PricingStatistics, Status, _freeze, decode_status
 
 __all__ = [
     "FleetColumn",
@@ -61,6 +61,7 @@ __all__ = [
     "IndexedDuals",
     "PortTimeProductDuals",
     "PricingFleet",
+    "VesselPriceResult",
     "tbb_available",
     "tbb_version",
 ]
@@ -1429,3 +1430,170 @@ class PricingFleet:
         effect when no solve is running.
         """
         self._core.cancel()
+
+    def price_vessel(
+        self,
+        vessel: int,
+        reduced_costs: npt.ArrayLike,
+        forbidden_edges: npt.ArrayLike | None = None,
+        *,
+        max_paths: int = 1,
+        negative_only: bool = True,
+        tolerance: float = 1e-9,
+        time_limit: float | None = None,
+        exclude_fixed: bool = False,
+    ) -> VesselPriceResult:
+        """Price one vessel with reduced edge costs of your own.
+
+        For frameworks that hand each subproblem its own reduced costs, such
+        as a branch-and-price solver with one pricing callback per vessel.
+        The fleet's shared reduced costs are not used: ``reduced_costs``
+        (one per edge) replaces them for this call. The vessel's
+        ``cost_offsets`` and forbidden edges still apply; its
+        ``edge_coefficients`` do not enter the costs, which are taken as
+        final. Runs on the calling thread; calls for different vessels may
+        run in parallel threads.
+
+        Parameters
+        ----------
+        vessel:
+            Position of the vessel in the fleet (see ``index_of``).
+        reduced_costs:
+            One reduced cost per edge. ``inf`` removes an edge.
+        forbidden_edges:
+            Edge ids the vessel may not use in this call only.
+        max_paths, negative_only, tolerance:
+            As for ``solve``.
+        time_limit:
+            Seconds for the resource-constrained search (``None``: no limit).
+            A DAG solve always runs to completion.
+        exclude_fixed:
+            Leave out the vessel's ``fixed_cost`` and ``fixed_coefficients``
+            (whose dual contribution uses the duals of the last
+            ``update_duals``, zero before the first). Use it when the
+            framework prices those terms itself.
+
+        Returns
+        -------
+        VesselPriceResult
+            ``lower_bound`` is always a valid lower bound on the minimum
+            reduced cost; ``best_reduced_cost`` is exact only when ``exact``.
+        """
+        index = operator.index(vessel)
+        count = self.num_vessels
+        if not 0 <= index < count:
+            raise IndexError(f"vessel index {index} is outside [0, {count})")
+        try:
+            costs = np.ascontiguousarray(reduced_costs, dtype=np.float64)
+        except (TypeError, ValueError):
+            raise TypeError("reduced_costs must be a 1-D array of real numbers") from None
+        num_edges = self._network.num_edges
+        if costs.shape != (num_edges,):
+            raise ValueError(
+                f"reduced_costs has shape {costs.shape}, expected ({num_edges},): one per edge"
+            )
+        if np.isnan(costs).any() or (costs == -math.inf).any():
+            raise ValueError("reduced_costs must be finite, or inf to remove an edge")
+        if forbidden_edges is None:
+            forbidden = _EMPTY_INDEX
+        else:
+            forbidden = np.asarray(forbidden_edges)
+            if forbidden.size and forbidden.dtype.kind not in "iu":
+                raise TypeError("forbidden_edges must hold integer edge ids")
+            forbidden = np.ascontiguousarray(forbidden.ravel(), dtype=np.int64)
+        max_paths, negative_only, tolerance, limit = self._solve_arguments(
+            max_paths, negative_only, tolerance, time_limit
+        )
+        start = time.perf_counter()
+        raw = self._core.price_vessel(
+            index, costs, forbidden, max_paths, negative_only, tolerance, limit,
+            bool(exclude_fixed),
+        )
+        elapsed = time.perf_counter() - start
+        with self._lock:
+            vessel_id = self._ids[index]
+            source = int(self._sources[index])
+        network = self._network
+        names = network._columns
+        resources = raw["resources"].reshape(raw["reduced_cost"].shape[0], len(names))
+        edge_ptr = raw["edge_ptr"].tolist()
+        coef_ptr = raw["coef_ptr"].tolist()
+        columns = tuple(
+            FleetColumn(
+                vessel_id, index, network, source, self._num_constraints,
+                raw["edges"][edge_ptr[c]:edge_ptr[c + 1]], original, reduced,
+                dict(zip(names, resources[c].tolist())),
+                raw["coef_row"][coef_ptr[c]:coef_ptr[c + 1]],
+                raw["coef_value"][coef_ptr[c]:coef_ptr[c + 1]],
+            )
+            for c, (original, reduced) in enumerate(
+                zip(raw["original_cost"].tolist(), raw["reduced_cost"].tolist())
+            )
+        )
+        labels = raw["labels"]
+        statistics = PricingStatistics(
+            self._algorithm, 0.0, labels[0], 0.0, elapsed, *labels[1:]
+        )
+        return VesselPriceResult(
+            columns, decode_status(raw["status"]), bool(raw["exact"]),
+            float(raw["best_reduced_cost"]), float(raw["lower_bound"]), statistics,
+        )
+
+
+class VesselPriceResult(Sequence[FleetColumn]):
+    """Outcome of ``PricingFleet.price_vessel``: columns of one vessel.
+
+    Behaves like an immutable list of ``FleetColumn`` objects, cheapest
+    reduced cost first, and carries:
+
+    status:
+        ``"optimal"``, ``"unreachable"``, ``"infeasible"``, or
+        ``"interrupted"`` when the time limit stopped the search.
+    exact:
+        Whether the search ran to completion with an exact algorithm.
+    best_reduced_cost:
+        The exact minimum reduced cost when ``exact``; the best found by a
+        completed heuristic search; ``nan`` when interrupted; ``inf`` when
+        no path exists.
+    lower_bound:
+        Always a valid lower bound on the minimum reduced cost: equal to
+        ``best_reduced_cost`` when ``exact``, otherwise the minimum over all
+        paths with the resource limits ignored. This is what a
+        branch-and-price framework may use as the subproblem's dual bound.
+    statistics:
+        ``PricingStatistics``.
+    """
+
+    __slots__ = ("columns", "status", "exact", "best_reduced_cost", "lower_bound", "statistics")
+
+    def __init__(
+        self,
+        columns: tuple[FleetColumn, ...],
+        status: Status,
+        exact: bool,
+        best_reduced_cost: float,
+        lower_bound: float,
+        statistics: PricingStatistics,
+    ) -> None:
+        self.columns = columns
+        self.status = status
+        self.exact = exact
+        self.best_reduced_cost = best_reduced_cost
+        self.lower_bound = lower_bound
+        self.statistics = statistics
+
+    def __getitem__(self, index):  # type: ignore[override]
+        return self.columns[index]
+
+    def __len__(self) -> int:
+        return len(self.columns)
+
+    def __iter__(self):  # type: ignore[override]
+        return iter(self.columns)
+
+    def __repr__(self) -> str:
+        return (
+            f"VesselPriceResult(columns={len(self.columns)}, status={self.status.value!r}, "
+            f"exact={self.exact}, best_reduced_cost={self.best_reduced_cost!r}, "
+            f"lower_bound={self.lower_bound!r})"
+        )

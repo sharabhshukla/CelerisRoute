@@ -20,8 +20,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -136,6 +138,50 @@ struct FleetResult {
     SolveStats labels;             // summed over vessels (max for max_active_labels)
 };
 
+// Options of PricingFleet::price_vessel.
+struct VesselPriceOptions {
+    std::uint32_t max_paths = 1;
+    bool negative_only = true;
+    double tolerance = 1e-9;
+    // Seconds; applies to the resource-constrained search (a DAG solve is
+    // linear and always runs to completion). +infinity means none.
+    double time_limit = std::numeric_limits<double>::infinity();
+    // true: leave out the vessel's fixed cost and fixed coefficients, for a
+    // caller (such as a branch-and-price framework) that accounts for them
+    // itself.
+    bool exclude_fixed = false;
+};
+
+// Outcome of pricing one vessel with caller-supplied reduced costs. Column c
+// owns edges [edge_ptr[c], edge_ptr[c + 1]) and coefficients
+// [coef_ptr[c], coef_ptr[c + 1]), cheapest reduced cost first.
+struct VesselPriceResult {
+    // Optimal, Unreachable, Infeasible, or Interrupted (stopped by the time
+    // limit before an answer was established).
+    Status status = Status::Interrupted;
+    // True only when the search ran to completion with an exact algorithm
+    // (DAG, or RCSP with dominance_tolerance == 0).
+    bool exact = false;
+    // Exact minimum reduced cost when `exact`; the best one found by a
+    // completed heuristic search; NaN when interrupted; +infinity when no
+    // path exists.
+    double best_reduced_cost = std::numeric_limits<double>::quiet_NaN();
+    // Always a valid lower bound on the minimum reduced cost: equal to
+    // best_reduced_cost when exact, otherwise the resource-relaxed (DAG)
+    // minimum on the same costs and forbidden edges.
+    double lower_bound = -kInf;
+    SolveStats labels;
+
+    std::vector<std::int64_t> edge_ptr;
+    std::vector<std::int64_t> edges;
+    std::vector<double> original_cost;
+    std::vector<double> reduced_cost;
+    std::vector<double> resources;  // columns x resource columns, row-major
+    std::vector<std::int64_t> coef_ptr;
+    std::vector<std::int64_t> coef_row;  // ascending within a column
+    std::vector<double> coef_value;
+};
+
 // Bytes held by a fleet, by owner.
 struct FleetMemory {
     std::size_t shared_graph = 0;   // topology, costs and resource tables
@@ -178,6 +224,22 @@ public:
     FleetResult price(std::span<const double> duals, std::uint32_t max_paths, bool negative_only,
                       double tolerance, double time_limit);
 
+    // Prices one vessel on the calling thread with caller-supplied reduced
+    // edge costs (one per edge id), which replace the shared reduced costs
+    // for this call only. The vessel's cost offsets (and the edges it
+    // forbids) still apply; its vessel-specific coefficients do not enter
+    // the costs, which the caller provides final. `extra_forbidden` edges are
+    // removed for this call only. Unless options.exclude_fixed, the vessel's
+    // fixed cost and fixed coefficients (priced with the fleet's current
+    // duals, zero before the first update) are added.
+    //
+    // Calls for different vessels may run concurrently; each draws its own
+    // workspace. They are serialised with add_vessels, prepare, update_duals,
+    // solve and price. cancel() does not affect them.
+    VesselPriceResult price_vessel(std::size_t vessel, std::span<const double> edge_reduced_costs,
+                                   std::span<const EdgeId> extra_forbidden,
+                                   const VesselPriceOptions& options);
+
     // Asks the solve in progress to stop; a no-op when none is running. Safe
     // to call from any thread.
     void cancel();
@@ -216,7 +278,9 @@ private:
     void price_vessel(std::size_t index, Workspace& workspace, const SolveParams& params,
                       Outcome& outcome) const;
     void append_column(const Vessel& vessel, const PathResult& path, double fixed_reduced,
-                       Workspace& workspace, Outcome& outcome) const;
+                       Workspace& workspace, Outcome& outcome, bool include_fixed = true) const;
+    std::unique_ptr<Workspace> acquire_workspace();
+    void release_workspace(std::unique_ptr<Workspace> workspace);
     FleetResult assemble() const;
 
     std::shared_ptr<const CompiledGraph> graph_;
@@ -258,7 +322,12 @@ private:
     std::vector<double> duals_;           // num_constraints_ + 1; the last entry is 0
     std::vector<double> shared_reduced_;  // by slot
 
-    mutable std::mutex mutex_;  // guards everything above
+    // Guards everything above. Shared only by price_vessel, which reads the
+    // fleet but writes nothing of it; every other user takes it exclusively.
+    mutable std::shared_mutex mutex_;
+    // Workspaces of price_vessel calls, separate from the worker slots.
+    mutable std::mutex spare_mutex_;
+    std::vector<std::unique_ptr<Workspace>> spare_workspaces_;
     std::atomic<bool> running_{false};
     std::atomic<bool> cancel_requested_{false};
     std::atomic<std::uint32_t> debug_fail_{kInvalid};

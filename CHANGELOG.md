@@ -4,6 +4,18 @@ All notable changes to CelerisRoute are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- A flat C ABI, `celerisroute/c_api.h`, built as the shared library
+  `celerisroute_c` with `-DCELERISROUTE_BUILD_CAPI=ON`. It exposes what the
+  Python module exposes, for callers such as the Julia package.
+- `PricingFleet.price_vessel`: price one vessel with reduced edge costs of
+  your own, on the calling thread, with a lower bound that stays valid when
+  the search is interrupted. Made for branch-and-price frameworks that price
+  each subproblem separately.
+
 ## 0.1.0 - 2026-11-17
 
 First pre-release. The project was called CelerisPath (`celerispath`) during

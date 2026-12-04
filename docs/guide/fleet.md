@@ -223,6 +223,30 @@ fleet = cr.PricingFleet(network, dual_mapping=mapping)
 indexed by `(port, day, product)`; a dual array of that shape can then be
 passed to `fleet.price` as it is.
 
+## One vessel with costs of your own
+
+Branch-and-price frameworks often price one subproblem at a time and hand it
+reduced costs they computed themselves, for example after branching changed
+them. `price_vessel` prices a single vessel with one reduced cost per edge,
+on the calling thread, reusing everything the fleet has prepared:
+
+```python
+reduced = network.edge_cost - A.T @ np.array([100.0, 170.0, 0.0, 0.0, 0.0])
+alone = fleet.price_vessel(fleet.index_of("Aurora"), reduced, exclude_fixed=True)
+
+print(alone.best_reduced_cost, alone.lower_bound, alone.exact)   # -120.0 -120.0 True
+print(alone[0].original_cost)                                    # 150.0
+```
+
+`exclude_fixed=True` leaves out the hire and the convexity row, which such a
+framework prices on its own. The vessel's cost offsets and forbidden edges
+still apply, and `forbidden_edges=` removes more edges for this call only.
+
+`lower_bound` is always a valid lower bound on the vessel's minimum reduced
+cost. After `time_limit=` stops the search, `status` is `"interrupted"`,
+`exact` is false, and the bound is the minimum with the resource limits
+ignored: still safe to use as the subproblem's dual bound.
+
 ## Engine or fleet?
 
 | | `PricingEngine` / `BatchPricingEngine` | `PricingFleet` |

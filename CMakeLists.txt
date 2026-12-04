@@ -4,6 +4,7 @@ project(celerisroute LANGUAGES CXX)
 
 option(CELERISROUTE_BUILD_PYTHON "Build the Python extension module" ON)
 option(CELERISROUTE_BUILD_BENCHMARKS "Build the native C++ benchmark harness" OFF)
+option(CELERISROUTE_BUILD_CAPI "Build the shared C ABI library celerisroute_c and its tests" OFF)
 set(CELERISROUTE_WITH_TBB "AUTO" CACHE STRING
   "oneTBB work-stealing scheduler for PricingFleet: AUTO (use if found), ON (require), OFF")
 set_property(CACHE CELERISROUTE_WITH_TBB PROPERTY STRINGS AUTO ON OFF)
@@ -130,6 +131,60 @@ if(CELERISROUTE_BUILD_PYTHON)
 
   if(SKBUILD)
     install(TARGETS _core LIBRARY DESTINATION celerisroute RUNTIME DESTINATION celerisroute)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Shared C ABI library celerisroute_c, for callers other than Python (Julia's
+# ccall, for one). It links the static core and does not depend on Python.
+# ---------------------------------------------------------------------------
+if(CELERISROUTE_BUILD_CAPI)
+  # The version of the core is the version of the Python package.
+  file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml" CELERISROUTE_VERSION_LINE
+       REGEX "^version = \"[^\"]+\"" LIMIT_COUNT 1)
+  string(REGEX REPLACE "^version = \"([^\"]+)\".*" "\\1" CELERISROUTE_VERSION
+         "${CELERISROUTE_VERSION_LINE}")
+
+  add_library(celerisroute_c SHARED cpp/bindings/c_api.cpp)
+  target_link_libraries(celerisroute_c PRIVATE celerisroute_core)
+  target_include_directories(celerisroute_c PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cpp/include>
+    $<INSTALL_INTERFACE:include>)
+  target_compile_definitions(celerisroute_c PRIVATE
+    CELERISROUTE_C_BUILD CELERISROUTE_VERSION="${CELERISROUTE_VERSION}")
+  set_target_properties(celerisroute_c PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    PUBLIC_HEADER cpp/include/celerisroute/c_api.h)
+  if(MSVC)
+    target_compile_options(celerisroute_c PRIVATE /W3 /EHsc /bigobj)
+  else()
+    target_compile_options(celerisroute_c PRIVATE -Wall -Wextra)
+  endif()
+  # Export only the cr_ functions, not the C++ symbols of the static core.
+  if(CMAKE_SYSTEM_NAME MATCHES "Linux|FreeBSD")
+    target_link_options(celerisroute_c PRIVATE "LINKER:--exclude-libs,ALL")
+  endif()
+
+  include(GNUInstallDirs)
+  install(TARGETS celerisroute_c
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/celerisroute)
+  install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/celerisroute)
+
+  include(CTest)
+  if(BUILD_TESTING)
+    add_executable(test_c_api cpp/tests/test_c_api.cpp)
+    target_link_libraries(test_c_api PRIVATE celerisroute_c)
+    add_test(NAME c_api COMMAND test_c_api)
+    # The test needs the DLL next to it on Windows.
+    if(WIN32)
+      add_custom_command(TARGET test_c_api POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:celerisroute_c> $<TARGET_FILE_DIR:test_c_api>)
+    endif()
   endif()
 endif()
 

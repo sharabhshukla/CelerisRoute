@@ -510,6 +510,55 @@ NB_MODULE(_core, m) {
                                        memory.vessels, memory.bound_cache, memory.workspaces,
                                        memory.results);
              })
+        // One vessel with caller-supplied edge reduced costs, on the calling
+        // thread. -> dict of flat arrays like a fleet result, for one vessel.
+        .def(
+            "price_vessel",
+            [](const PyFleet& self, std::size_t vessel, const InArray<double>& reduced_costs,
+               const InArray<std::int64_t>& forbidden, std::uint32_t max_paths,
+               bool negative_only, double tolerance, double time_limit, bool exclude_fixed) {
+                const std::vector<double> costs(reduced_costs.data(),
+                                                reduced_costs.data() + reduced_costs.shape(0));
+                const std::uint32_t num_edges = self.fleet->graph().topology().num_edges();
+                std::vector<EdgeId> removed;
+                removed.reserve(forbidden.shape(0));
+                for (const std::int64_t edge : as_span(forbidden)) {
+                    if (edge < 0 || edge >= static_cast<std::int64_t>(num_edges)) {
+                        throw std::invalid_argument("forbidden edge " + std::to_string(edge) +
+                                                    " is outside [0, " +
+                                                    std::to_string(num_edges) + ")");
+                    }
+                    removed.push_back(static_cast<EdgeId>(edge));
+                }
+                VesselPriceOptions options;
+                options.max_paths = max_paths;
+                options.negative_only = negative_only;
+                options.tolerance = tolerance;
+                options.time_limit = time_limit;
+                options.exclude_fixed = exclude_fixed;
+                VesselPriceResult r;
+                {
+                    const nb::gil_scoped_release release;
+                    r = self.fleet->price_vessel(vessel, costs, removed, options);
+                }
+                nb::dict out;
+                out["status"] = static_cast<int>(r.status);
+                out["exact"] = r.exact;
+                out["best_reduced_cost"] = r.best_reduced_cost;
+                out["lower_bound"] = r.lower_bound;
+                out["labels"] = stats_tuple(r.labels);
+                out["original_cost"] = to_numpy(std::move(r.original_cost));
+                out["reduced_cost"] = to_numpy(std::move(r.reduced_cost));
+                out["resources"] = to_numpy(std::move(r.resources));
+                out["edge_ptr"] = to_numpy(std::move(r.edge_ptr));
+                out["edges"] = to_numpy(std::move(r.edges));
+                out["coef_ptr"] = to_numpy(std::move(r.coef_ptr));
+                out["coef_row"] = to_numpy(std::move(r.coef_row));
+                out["coef_value"] = to_numpy(std::move(r.coef_value));
+                return out;
+            },
+            "vessel"_a, "reduced_costs"_a.noconvert(), "forbidden"_a.noconvert(), "max_paths"_a,
+            "negative_only"_a, "tolerance"_a, "time_limit"_a, "exclude_fixed"_a)
         .def(
             "debug_fail_vessel",
             [](const PyFleet& self, std::int64_t vessel) {
